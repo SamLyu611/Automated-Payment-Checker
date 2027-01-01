@@ -60,9 +60,10 @@ CREATE TABLE IF NOT EXISTS exceptions (
 -- ---------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS decisions (
     decision_id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id            TEXT NOT NULL,
     payment_ref       TEXT NOT NULL,
     decision          TEXT NOT NULL CHECK (decision IN ('APPROVE', 'HOLD', 'ESCALATE')),
-    decided_by        TEXT NOT NULL,
+    decided_by        TEXT NOT NULL CHECK (length(trim(decided_by)) > 0),
     reason            TEXT NOT NULL CHECK (length(trim(reason)) > 0),  -- A reason is compulsory.
     decided_at        TEXT NOT NULL
 );
@@ -79,3 +80,5 @@ BEFORE DELETE ON decisions
 BEGIN
     SELECT RAISE(ABORT, 'Decisions cannot be deleted.');
 END;
+
+CREATE TABLE IF NOT EXISTS current_run (run_id TEXT PRIMARY KEY);

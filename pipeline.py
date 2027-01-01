@@ -8,9 +8,9 @@ pipeline.py  -  Runs steps 1, 2 and 3 of the payment verification workflow.
     (4. A HUMAN decides         -> done separately with record_decision.py)
 
 How to run it:
-    python pipeline.py
+    python3 pipeline.py
 
-Everything it produces goes into the "output" folder.
+Reports go into output/. The local database is payments.db.
 """
 
 # ---------------------------------------------------------------------------
@@ -31,11 +31,11 @@ from pathlib import Path
 # Settings. Kept in one place so they're easy to find and change.
 # ---------------------------------------------------------------------------
 BASE = Path(__file__).parent
-INTERNAL_FILE = BASE / "data" / "internal_payments.csv"   # what we asked to pay
-BANK_FILE     = BASE / "data" / "bank_statement.csv"      # what the bank says it paid
+INTERNAL_FILE = BASE / "internal_payments.csv"   # what we asked to pay
+BANK_FILE     = BASE / "bank_statement.csv"      # what the bank says it paid
 DATABASE      = BASE / "payments.db"
-SCHEMA_SQL    = BASE / "sql" / "schema.sql"
-CHECKS_SQL    = BASE / "sql" / "checks.sql"
+SCHEMA_SQL    = BASE / "schema.sql"
+CHECKS_SQL    = BASE / "checks.sql"
 OUTPUT        = BASE / "output"
 
 # How similar two names must be (0 = nothing alike, 1 = identical).
@@ -56,6 +56,12 @@ def check_row(row: dict, id_field: str) -> list[str]:
     problems = []
 
     # Every important box must be filled in.
+    if None in row:
+        return ["Extra CSV columns"]
+    if any(" || " in (v or "") for v in row.values()):
+        return ["Reserved field separator in input"]
+    if None in row.values():
+        return ["Missing CSV fields"]
     for field, value in row.items():
         if value is None or value.strip() == "":
             problems.append(f"'{field}' is empty")
@@ -71,6 +77,8 @@ def check_row(row: dict, id_field: str) -> list[str]:
     # Amount must be a real number, above zero, with no more than 2 decimal places.
     try:
         amount = Decimal(row.get("amount", ""))
+        if not amount.is_finite() or amount > Decimal("92233720368547758.07"):
+            return problems + ["Amount outside supported range"]
         if amount <= 0:
             problems.append(f"amount {amount} is not above zero")
         if amount != amount.quantize(Decimal("0.01")):
@@ -104,13 +112,23 @@ def read_and_check(path: Path, id_field: str):
     """
     good, rejected = [], []
     with open(path, newline="", encoding="utf-8") as f:
-        for row in csv.DictReader(f):
+        reader = csv.DictReader(f)
+        required = {id_field, "sort_code", "account_number", "amount", "currency"}
+        required.update(("payment_date", "beneficiary_name") if id_field == "payment_id"
+                        else ("value_date", "payee_name"))
+        if set(reader.fieldnames or []) != required or len(reader.fieldnames) != len(required):
+            raise ValueError(f"Unexpected columns in {path.name}")
+        seen = set()
+        for row in reader:
             problems = check_row(row, id_field)
+            if row[id_field] in seen:
+                raise ValueError(f"Duplicate reference in {path.name}: {row[id_field]}")
             if problems:
                 rejected.append({"source": path.name,
                                  "reference": row.get(id_field, "?"),
                                  "reasons": "; ".join(problems)})
             else:
+                seen.add(row[id_field])
                 good.append(row)
     return good, rejected
 
@@ -125,30 +143,29 @@ def load_into_database(conn, internal_rows, bank_rows):
     In this demo we clear the day's tables first so you can rerun it.
     (A real system would keep every day's batch and label it by date.)
     """
-    with conn:
-        conn.execute("DELETE FROM internal_payments")
-        conn.execute("DELETE FROM bank_statement")
+    conn.execute("DELETE FROM internal_payments")
+    conn.execute("DELETE FROM bank_statement")
 
-        # The '?' marks are placeholders. The database fills them in safely,
-        # so a strange value in the file can never be run as a command.
-        conn.executemany(
-            """INSERT INTO internal_payments
-               (payment_id, payment_date, beneficiary_name, sort_code,
-                account_number, amount_pence, currency)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            [(r["payment_id"], r["payment_date"], r["beneficiary_name"].strip(),
-              r["sort_code"], r["account_number"], to_pence(r["amount"]), r["currency"])
-             for r in internal_rows],
-        )
-        conn.executemany(
-            """INSERT INTO bank_statement
-               (bank_reference, value_date, payee_name, sort_code,
-                account_number, amount_pence, currency)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            [(r["bank_reference"], r["value_date"], r["payee_name"].strip(),
-              r["sort_code"], r["account_number"], to_pence(r["amount"]), r["currency"])
-             for r in bank_rows],
-        )
+    # The '?' marks are placeholders. The database fills them in safely,
+    # so a strange value in the file can never be run as a command.
+    conn.executemany(
+        """INSERT INTO internal_payments
+           (payment_id, payment_date, beneficiary_name, sort_code,
+            account_number, amount_pence, currency)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        [(r["payment_id"], r["payment_date"], r["beneficiary_name"].strip(),
+          r["sort_code"], r["account_number"], to_pence(r["amount"]), r["currency"])
+         for r in internal_rows],
+    )
+    conn.executemany(
+        """INSERT INTO bank_statement
+           (bank_reference, value_date, payee_name, sort_code,
+            account_number, amount_pence, currency)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        [(r["bank_reference"], r["value_date"], r["payee_name"].strip(),
+          r["sort_code"], r["account_number"], to_pence(r["amount"]), r["currency"])
+         for r in bank_rows],
+    )
 
 
 # ===========================================================================
@@ -157,7 +174,7 @@ def load_into_database(conn, internal_rows, bank_rows):
 
 def run_sql_checks(conn) -> list[dict]:
     """Run every check in checks.sql and hand back the list of problems found."""
-    sql = CHECKS_SQL.read_text()
+    sql = CHECKS_SQL.read_text(encoding="utf-8")
     cursor = conn.execute(sql)
     columns = [c[0] for c in cursor.description]
     return [dict(zip(columns, row)) for row in cursor.fetchall()]
@@ -173,8 +190,8 @@ FILLER_WORDS = {"LTD", "LIMITED", "PLC", "LLP", "CO", "COMPANY", "THE"}
 def tidy_name(name: str) -> str:
     """
     Make two names comparable:
-    'J. Patel & Sons Ltd'      -> 'J PATEL AND SONS'
-    'J Patel and Sons Limited' -> 'J PATEL AND SONS'
+    'Mock & Sons Ltd'      -> 'MOCK AND SONS'
+    'Mock and Sons Limited' -> 'MOCK AND SONS'
     """
     name = name.upper().replace("&", " AND ")
     name = re.sub(r"[^A-Z0-9 ]", " ", name)              # drop dots, commas, dashes...
@@ -184,7 +201,8 @@ def tidy_name(name: str) -> str:
 
 def name_similarity(a: str, b: str) -> float:
     """Score from 0 to 1 for how alike two names are after tidying."""
-    return SequenceMatcher(None, tidy_name(a), tidy_name(b)).ratio()
+    a, b = tidy_name(a), tidy_name(b)
+    return SequenceMatcher(None, a, b).ratio() if a and b else 0.0
 
 
 def review_name_differences(sql_findings: list[dict]):
@@ -221,23 +239,21 @@ def update_statuses(conn, exceptions: list[dict]):
       NEEDS_REVIEW  - at least one problem; waits for a human
     """
     flagged = {e["payment_ref"] for e in exceptions}
-    with conn:
-        conn.execute("UPDATE internal_payments SET status = 'VERIFIED'")
-        conn.executemany(
-            "UPDATE internal_payments SET status = 'NEEDS_REVIEW' WHERE payment_id = ?",
-            [(ref,) for ref in flagged],
-        )
+    conn.execute("UPDATE internal_payments SET status = 'VERIFIED'")
+    conn.executemany(
+        "UPDATE internal_payments SET status = 'NEEDS_REVIEW' WHERE payment_id = ?",
+        [(ref,) for ref in flagged],
+    )
 
 
 def save_exceptions(conn, run_id: str, exceptions: list[dict], now: str):
     """Keep a permanent copy of every problem in the database."""
-    with conn:
-        conn.executemany(
-            """INSERT INTO exceptions (run_id, payment_ref, issue, detail, severity, found_at)
-               VALUES (?, ?, ?, ?, ?, ?)""",
-            [(run_id, e["payment_ref"], e["issue"], e["detail"], e["severity"], now)
-             for e in exceptions],
-        )
+    conn.executemany(
+        """INSERT INTO exceptions (run_id, payment_ref, issue, detail, severity, found_at)
+           VALUES (?, ?, ?, ?, ?, ?)""",
+        [(run_id, e["payment_ref"], e["issue"], e["detail"], e["severity"], now)
+         for e in exceptions],
+    )
 
 
 def file_fingerprint(path: Path) -> str:
@@ -247,7 +263,7 @@ def file_fingerprint(path: Path) -> str:
 
 def write_reports(run_dir: Path, run_id, now, exceptions, cleared, rejected, conn):
     """Write the files a person (or an auditor) will look at."""
-    run_dir.mkdir(parents=True, exist_ok=True)
+    run_dir.mkdir(parents=True, exist_ok=False)
 
     # 1. The exception report: one line per problem, most serious first.
     order = {"HIGH": 0, "MEDIUM": 1, "LOW": 2}
@@ -306,10 +322,10 @@ def alert_payments_team(run_id, exceptions, rejected, statuses, run_dir):
         lines += ["", "Rejected before checking (fix the source data):"]
         lines += [f"  {r['reference']} ({r['source']}): {r['reasons']}" for r in rejected]
     lines += ["", f"Full report: {run_dir / 'exceptions_report.csv'}",
-              "Record decisions with: python record_decision.py <payment_ref> APPROVE|HOLD|ESCALATE \"<your name>\" \"<reason>\""]
+              "Record decisions with: python3 record_decision.py <payment_ref> APPROVE|HOLD|ESCALATE \"<your name>\" \"<reason>\""]
 
     message = "\n".join(lines)
-    (run_dir / "alert.txt").write_text(message)
+    (run_dir / "alert.txt").write_text(message, encoding="utf-8")
     print(message)
 
 
@@ -319,25 +335,31 @@ def alert_payments_team(run_id, exceptions, rejected, statuses, run_dir):
 
 def main():
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    run_id = datetime.now(timezone.utc).strftime("RUN-%Y%m%d-%H%M%S")
+    run_id = datetime.now(timezone.utc).strftime("RUN-%Y%m%d-%H%M%S-%f")
     run_dir = OUTPUT / run_id
 
     conn = sqlite3.connect(DATABASE)
-    conn.executescript(SCHEMA_SQL.read_text())          # make sure the tables exist
+    conn.executescript(SCHEMA_SQL.read_text(encoding="utf-8"))
+    if "run_id" not in {r[1] for r in conn.execute("PRAGMA table_info(decisions)")}:
+        conn.execute("ALTER TABLE decisions ADD COLUMN run_id TEXT NOT NULL DEFAULT 'legacy'")
 
     # STEP 1
     internal_ok, internal_bad = read_and_check(INTERNAL_FILE, "payment_id")
     bank_ok, bank_bad = read_and_check(BANK_FILE, "bank_reference")
     rejected = internal_bad + bank_bad
-    load_into_database(conn, internal_ok, bank_ok)
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        load_into_database(conn, internal_ok, bank_ok)
 
-    # STEP 2
-    findings = run_sql_checks(conn)
+        # STEP 2
+        findings = run_sql_checks(conn)
+        conn.execute("DELETE FROM current_run")
+        conn.execute("INSERT INTO current_run VALUES (?)", (run_id,))
 
-    # STEP 3
-    exceptions, cleared = review_name_differences(findings)
-    update_statuses(conn, exceptions)
-    save_exceptions(conn, run_id, exceptions + cleared, now)
+        # STEP 3
+        exceptions, cleared = review_name_differences(findings)
+        update_statuses(conn, exceptions)
+        save_exceptions(conn, run_id, exceptions + cleared, now)
     exceptions, statuses = write_reports(run_dir, run_id, now, exceptions, cleared, rejected, conn)
     alert_payments_team(run_id, exceptions, rejected, statuses, run_dir)
 
